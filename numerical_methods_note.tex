@@ -1,0 +1,396 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{parskip}
+
+% ── Python listing style ──────────────────────────────────────────────────────
+\lstdefinestyle{pycode}{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{gray!10},
+  frame=single,
+  framerule=0.4pt,
+  rulecolor=\color{gray!50},
+  keywordstyle=\color{blue!70!black}\bfseries,
+  stringstyle=\color{orange!80!black},
+  commentstyle=\color{green!50!black}\itshape,
+  showstringspaces=false,
+  tabsize=4,
+  breaklines=true,
+  captionpos=b,
+}
+\lstset{style=pycode}
+
+% ── convenience macros ────────────────────────────────────────────────────────
+\newcommand{\iL}{i_L}
+\newcommand{\VL}{V_L}
+\newcommand{\dt}{\Delta t}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\title{\textbf{Numerical Methods for Inductor Current Integration}\\
+       \large A Working Note for the DAB Converter Explorer}
+\author{}
+\date{}
+% ─────────────────────────────────────────────────────────────────────────────
+
+\begin{document}
+\maketitle
+\tableofcontents
+\bigskip
+
+% =============================================================================
+\section{The Governing ODE}
+% =============================================================================
+
+Consider an inductor $L$ with series resistance $R$ driven by a voltage
+source $\VL(t)$.  Applying Kirchhoff's voltage law:
+
+\begin{equation}
+  \VL(t) \;=\; L\,\frac{d\iL}{dt} \;+\; R\,\iL
+  \label{eq:kvl}
+\end{equation}
+
+Rearranging into the standard first-order ODE form:
+
+\begin{equation}
+  \boxed{\frac{d\iL}{dt} \;=\; \frac{\VL(t) - R\,\iL}{L}}
+  \label{eq:ode}
+\end{equation}
+
+In the DAB explorer, $\VL(t) = V_1(t) - V_2(t)$ is the difference of two
+square waves.  It is \emph{piecewise constant} — it jumps between a finite
+set of levels at the switching instants and is otherwise flat.
+
+\medskip
+\noindent\textbf{Goal:} given $\VL(t)$ on a discrete grid of $N$ points,
+compute $\iL(t)$ accurately in steady state.
+
+% =============================================================================
+\section{Method 1 — Cumulative Sum (\texttt{cumsum})}
+% =============================================================================
+
+\subsection*{What it computes}
+
+If $R = 0$, equation~\eqref{eq:ode} reduces to pure integration:
+\[
+  \iL(t) \;=\; \frac{1}{L}\int_0^t \VL(\tau)\,d\tau
+\]
+Discretised over a uniform grid with step $\dt$:
+\begin{equation}
+  \iL[n] \;\approx\; \frac{\dt}{L}\sum_{k=0}^{n}\VL[k]
+  \quad\longleftrightarrow\quad
+  \texttt{np.cumsum(vL) * dt / L}
+\end{equation}
+
+\subsection*{Steady-state DC removal}
+
+For steady-state periodic operation the net volt-second product over one
+period is zero ($\int_0^T \VL\,dt = 0$), so the DC component of
+\texttt{cumsum} is removed:
+\begin{lstlisting}
+i_raw = np.cumsum(vL) * dt / L
+i_L   = i_raw - i_raw.mean()   # enforce periodicity
+\end{lstlisting}
+
+\subsection*{When it is valid}
+\begin{itemize}
+  \item $R = 0$ exactly (ideal inductor).
+  \item Steady-state only (not transient startup).
+\end{itemize}
+
+\subsection*{Why it fails with $R > 0$}
+
+The term $R\,\iL$ in~\eqref{eq:ode} is a \emph{feedback} from the current
+back into its own derivative.  \texttt{cumsum} treats $\VL$ as the sole
+driver and completely ignores this term.  The result is not merely
+inaccurate — it is solving the \emph{wrong equation}.
+
+% =============================================================================
+\section{Method 2 — Forward Euler (Explicit)}
+% =============================================================================
+
+\subsection*{Formula}
+
+Approximate the derivative by a forward difference:
+\begin{equation}
+  \iL[n+1] \;=\; \iL[n] \;+\; \dt\cdot\frac{\VL[n] - R\,\iL[n]}{L}
+  \label{eq:fwd_euler}
+\end{equation}
+
+\begin{lstlisting}
+i = np.zeros(N)
+for n in range(N - 1):
+    i[n+1] = i[n] + dt * (vL[n] - R * i[n]) / L
+\end{lstlisting}
+
+\subsection*{Accuracy and stability}
+
+\begin{itemize}
+  \item \textbf{Order:} 1st order — error $\propto \dt$.
+  \item \textbf{Stability condition:} $\dt < \dfrac{2L}{R}$
+        (step must be smaller than the circuit time constant $\tau = L/R$).
+  \item Can diverge (oscillate and grow) if $\dt$ is too large relative to $\tau$.
+\end{itemize}
+
+\subsection*{When to use}
+Quick prototyping when $R$ is small (i.e.\ $\tau \gg \dt$) and stability is
+not a concern.
+
+% =============================================================================
+\section{Method 3 — Backward Euler (Implicit)}
+% =============================================================================
+
+\subsection*{Formula}
+
+Evaluate the right-hand side at the \emph{next} time step $n+1$:
+\[
+  \iL[n+1] = \iL[n] + \dt\cdot\frac{\VL[n+1] - R\,\iL[n+1]}{L}
+\]
+Solving for $\iL[n+1]$ explicitly (linear equation):
+\begin{equation}
+  \iL[n+1] \;=\; \frac{\iL[n] \;+\; \dfrac{\dt}{L}\,\VL[n+1]}
+                      {1 \;+\; \dfrac{\dt\,R}{L}}
+  \label{eq:bwd_euler}
+\end{equation}
+
+\begin{lstlisting}
+alpha = dt * R / L
+i = np.zeros(N)
+for n in range(N - 1):
+    i[n+1] = (i[n] + dt * vL[n+1] / L) / (1 + alpha)
+\end{lstlisting}
+
+\subsection*{Accuracy and stability}
+
+\begin{itemize}
+  \item \textbf{Order:} 1st order — same as Forward Euler.
+  \item \textbf{Stability:} unconditional — works for any $\dt$ and any $R$.
+  \item Tends to introduce numerical \emph{damping} (underestimates oscillatory
+        behaviour at large $\dt$).
+\end{itemize}
+
+\subsection*{When to use}
+
+When $R$ is large relative to $L/\dt$ and stability is more important than
+high accuracy.
+
+% =============================================================================
+\section{Method 4 — Trapezoidal / Crank--Nicolson}
+% =============================================================================
+
+\subsection*{Derivation}
+
+Average the Forward Euler and Backward Euler right-hand sides:
+\[
+  \iL[n+1] = \iL[n] + \frac{\dt}{2}
+  \left[\frac{\VL[n]-R\,\iL[n]}{L} + \frac{\VL[n+1]-R\,\iL[n+1]}{L}\right]
+\]
+Collect $\iL[n+1]$ terms on the left:
+
+\begin{equation}
+  \boxed{
+    \iL[n+1] \;=\; \iL[n]\,\frac{1-\alpha}{1+\alpha}
+                 \;+\; \frac{\dt}{2L(1+\alpha)}\bigl(\VL[n]+\VL[n+1]\bigr)
+  }
+  \quad \alpha = \frac{\dt\,R}{2L}
+  \label{eq:trap}
+\end{equation}
+
+\begin{lstlisting}
+alpha = dt * R / (2 * L)
+beta  = dt / (2 * L * (1 + alpha))
+coeff = (1 - alpha) / (1 + alpha)
+
+i = np.zeros(N)
+for n in range(N - 1):
+    i[n+1] = coeff * i[n] + beta * (vL[n] + vL[n+1])
+\end{lstlisting}
+
+\noindent Note: when $R = 0$, $\alpha = 0$, coeff $= 1$, and the formula
+reduces to the standard trapezoidal integration rule — equivalent to
+\texttt{cumsum} with the average of adjacent $\VL$ values.
+
+\subsection*{Accuracy and stability}
+
+\begin{itemize}
+  \item \textbf{Order:} 2nd order — error $\propto \dt^2$ (much better than
+        Euler methods for the same step size).
+  \item \textbf{Stability:} unconditional — no step-size constraint.
+  \item No artificial damping: oscillatory solutions are preserved accurately.
+\end{itemize}
+
+\subsection*{Why this is the right choice for the DAB explorer}
+
+\begin{enumerate}
+  \item $\VL$ is already computed on a fixed grid of $N = 4000$ points
+        — no step-size decision is needed.
+  \item 2nd order accuracy at $N = 4000$ gives negligible numerical error.
+  \item One formula handles both $R = 0$ and $R > 0$ without any code changes.
+  \item Single forward pass through the array — efficient and simple.
+\end{enumerate}
+
+% =============================================================================
+\section{Method 5 — \texttt{scipy.integrate.solve\_ivp}}
+% =============================================================================
+
+\subsection*{What it is}
+
+\texttt{solve\_ivp} is a general-purpose adaptive ODE integrator.  It
+automatically chooses and adjusts its internal step size to meet a
+user-specified error tolerance.
+
+\begin{lstlisting}
+from scipy.integrate import solve_ivp
+import numpy as np
+
+# vL_func(t) must interpolate vL at arbitrary t
+def didt(t, y):
+    return (vL_func(t) - R * y[0]) / L
+
+sol = solve_ivp(didt, t_span=[0, T],
+                y0=[i0],
+                method='RK45',          # or 'Radau' for stiff
+                t_eval=theta_rad,       # output at these points
+                rtol=1e-6, atol=1e-9)
+i_L = sol.y[0]
+\end{lstlisting}
+
+\subsection*{Key features}
+
+\begin{itemize}
+  \item \textbf{Adaptive step size:} zooms in where the solution changes fast,
+        coarsens where it is smooth.
+  \item \textbf{Error control:} you specify tolerances (\texttt{rtol},
+        \texttt{atol}); it guarantees accuracy automatically.
+  \item \textbf{Event detection:} can stop or record when a user-defined
+        condition is met (e.g.\ voltage crosses zero).
+  \item \textbf{Stiff solver:} \texttt{method='Radau'} or \texttt{'BDF'}
+        for circuits with widely separated time constants.
+\end{itemize}
+
+\subsection*{When \texttt{solve\_ivp} becomes necessary}
+
+\begin{enumerate}
+  \item \textbf{Nonlinear parasitics.}
+        Switch output capacitance $C_\text{oss}(v)$ is voltage-dependent.
+        The ODE becomes nonlinear: $dv/dt = i / C_\text{oss}(v)$.
+
+  \item \textbf{Unknown switching instants (ZVS boundary).}
+        ZVS is achieved when $v_{C_\text{oss}}$ reaches zero before the
+        dead time expires.  The crossing time is not known in advance —
+        \texttt{solve\_ivp} event detection finds it precisely.
+
+  \item \textbf{Multiple timescales.}
+        ZVS resonant commutation completes in nanoseconds; the switching
+        period is microseconds.  Adaptive stepping handles both scales
+        without wasting computation.
+
+  \item \textbf{Stiff systems.}
+        Transformer winding capacitance, snubber RC networks, and gate
+        driver parasitics create widely separated eigenvalues.
+        \texttt{method='Radau'} is designed for this.
+
+  \item \textbf{Startup transients.}
+        Simulating how the DAB reaches steady state from rest requires
+        integrating forward from $t = 0$, not assuming periodicity.
+\end{enumerate}
+
+\subsection*{Limitation for fixed-grid steady state}
+
+$\VL(t)$ is discontinuous at switching edges.  An adaptive stepper may
+place evaluation points on either side of a transition and mis-estimate
+the slope.  Either a fine \texttt{t\_eval} or explicit event handling is
+needed — making \texttt{solve\_ivp} more complex to set up than
+trapezoidal for this specific problem.
+
+% =============================================================================
+\section{Method 6 — Analytical Piecewise (Exact)}
+% =============================================================================
+
+\subsection*{Solution}
+
+Between any two consecutive switching instants $t_k$ and $t_{k+1}$,
+$\VL$ is constant.  The exact solution of~\eqref{eq:ode} is:
+
+\begin{equation}
+  \iL(t) \;=\; \frac{\VL}{R}
+               \;+\; \left(\iL(t_k) - \frac{\VL}{R}\right)
+                     e^{-R(t-t_k)/L}
+  \qquad t \in [t_k,\, t_{k+1})
+  \label{eq:analytical}
+\end{equation}
+
+Stitch segments together: the end value of segment $k$ is the initial
+condition for segment $k+1$.  As $R \to 0$, the exponential becomes a
+linear ramp of slope $\VL/L$.
+
+\subsection*{When to use}
+
+\begin{itemize}
+  \item $R/L$ is large enough that $\tau = L/R$ is comparable to the
+        switching half-period (exponential decay is visible within a segment).
+  \item Verification benchmark — the exact solution against which all
+        numerical methods can be checked.
+  \item No numerical parameters to tune; zero discretisation error.
+\end{itemize}
+
+\subsection*{Limitation}
+
+Only valid for \emph{piecewise-constant} $\VL$ and \emph{linear} circuits.
+Does not generalise to nonlinear elements.
+
+% =============================================================================
+\section{Decision Guide}
+% =============================================================================
+
+\begin{table}[h]
+\centering
+\caption{Summary of numerical methods for inductor current integration.}
+\label{tab:methods}
+\renewcommand{\arraystretch}{1.35}
+\begin{tabular}{@{}lccccl@{}}
+\toprule
+\textbf{Method} & \textbf{Order} & \textbf{Uncondit.\ stable} &
+\textbf{Handles $R>0$} & \textbf{Nonlinear} & \textbf{Best used when} \\
+\midrule
+\texttt{cumsum}    & 1st   & yes ($R=0$ only) & \textbf{no}  & no  & $R=0$, quick check \\
+Forward Euler      & 1st   & no               & yes          & yes & $\tau \gg \dt$, prototyping \\
+Backward Euler     & 1st   & yes              & yes          & ${}^\dagger$ & large $R$, stability needed \\
+\textbf{Trapezoidal} & \textbf{2nd} & \textbf{yes} & \textbf{yes} & ${}^\dagger$ & \textbf{fixed grid, any $R$} \\
+\texttt{solve\_ivp} & 4--5th & yes (adaptive) & yes          & yes & ZVS, $C_\text{oss}(v)$, stiff \\
+Analytical         & exact & ---              & yes          & no  & verification, large $R/L$ \\
+\bottomrule
+\multicolumn{6}{l}{${}^\dagger$ Requires Newton iteration per step for nonlinear $f(\iL)$.}
+\end{tabular}
+\end{table}
+
+% =============================================================================
+\section{DAB Explorer Roadmap}
+% =============================================================================
+
+\begin{description}
+  \item[\texttt{dab\_v1.py}] Two square waves $V_1$, $V_2$ and inductor
+    voltage $\VL = V_1 - V_2$.  No current.
+
+  \item[\texttt{dab\_v2.py}] Adds inductor current via \texttt{cumsum}.
+    Valid only for $R = 0$.
+
+  \item[\texttt{dab\_v3.py}] Replaces \texttt{cumsum} with the
+    \textbf{trapezoidal method} (equation~\eqref{eq:trap}).  Adds a
+    resistance slider $R$.  Handles both $R = 0$ and $R > 0$ correctly.
+
+  \item[\texttt{dab\_v4.py}] Benchmark: overlay trapezoidal vs.\
+    \texttt{solve\_ivp} on the same axes to confirm agreement and
+    demonstrate where each method is appropriate.
+
+  \item[Future — ZVS model] Topology-switching simulation with nonlinear
+    $C_\text{oss}(v)$ and dead-time modelling.  Uses \texttt{solve\_ivp}
+    with event detection to find the ZVS boundary precisely.
+\end{description}
+
+\end{document}
